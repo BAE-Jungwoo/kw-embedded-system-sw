@@ -22,8 +22,12 @@ OS_EVENT *TransToCashQ;
 OS_EVENT *LogQ;
 OS_EVENT *CashResultMbox;   // 현금 Task -> 거래 Task 출금 결과 회신용 메일박스
 
-// 공유 자원 보호를 위한 세마포어
-OS_EVENT *AccountSem;
+// 공유 자원 보호
+// AccountMutex: 계좌 배열 보호. 우선순위 상속(PIP)이 있는 Mutex를 사용해
+//   낮은 Task가 잡고 있는 동안 높은 Task가 기다리면 소유 Task를 PIP로 올려 우선순위 역전을 막음
+// CashBoxSem: ATM 현금 재고 보호 (잠금 순서: CashBoxSem → AccountMutex)
+#define ACCOUNT_MUTEX_PIP 0   // 계좌를 쓰는 Task 중 가장 높은 ResetTask(1)보다 높고 비어 있는 우선순위
+OS_EVENT *AccountMutex;
 OS_EVENT *CashBoxSem;
 
 static long cash_stock = 200000;  // ATM 내부의 현금량 (CashBoxSem으로 보호, 출금할 때마다 줄어듦)
@@ -508,12 +512,12 @@ void TransactionTask(void *pdata) {
                 continue;
             }
 
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
+            OSMutexPend(AccountMutex, 0, &err); // 계좌 정보 동기화
             // 잔액 부족
             if (trans->amount > accounts[acc_index].balance) {
                 printf("[거래처리] 잔액 부족으로 거래 거절\n");
                 PostFailedTrans(trans, auth->account_number, "잔액 부족");
-                OSSemPost(AccountSem); // 계좌 정보 동기화
+                OSMutexPost(AccountMutex); // 계좌 정보 동기화
                 OSMemPut(AuthMem, auth);
                 continue;
             }
@@ -523,11 +527,11 @@ void TransactionTask(void *pdata) {
                 printf("[안내] 오늘 남은 출금 가능 금액은 %d원입니다.\n",
                     accounts[acc_index].daily_withdraw_limit - accounts[acc_index].daily_used);
                 PostFailedTrans(trans, auth->account_number, "일일 출금 한도 초과");
-                OSSemPost(AccountSem); // 계좌 정보 동기화
+                OSMutexPost(AccountMutex); // 계좌 정보 동기화
                 OSMemPut(AuthMem, auth);
                 continue;
             }
-            OSSemPost(AccountSem); // 계좌 정보 동기화
+            OSMutexPost(AccountMutex); // 계좌 정보 동기화
 
             // 여기서 계좌 차감하지 않고 출금 Task로 넘긴 뒤, 메일박스로 처리 결과를 받음
             // (현금 Task가 우선순위가 높아 요청을 보내는 즉시 실행되고 결과를 회신)
@@ -536,9 +540,9 @@ void TransactionTask(void *pdata) {
                 trans = (TransactionInfo*)OSMboxPend(CashResultMbox, 0, &err);
 
                 if (trans->status == TX_SUCCESS) {
-                    OSSemPend(AccountSem, 0, &err);
+                    OSMutexPend(AccountMutex, 0, &err);
                     long balance_after = accounts[acc_index].balance;
-                    OSSemPost(AccountSem);
+                    OSMutexPost(AccountMutex);
                     printf("[거래처리] %ld원 출금 완료. 현재 잔액: %ld원\n", trans->amount, balance_after);
                 } else {
                     printf("[거래처리] 출금 실패: %s\n", trans->error_msg);
@@ -558,18 +562,18 @@ void TransactionTask(void *pdata) {
                 continue;
             }
 
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화 (변경과 파일 저장을 한 번에)
+            OSMutexPend(AccountMutex, 0, &err); // 계좌 정보 동기화 (변경과 파일 저장을 한 번에)
             if (accounts[acc_index].balance > LONG_MAX - trans->amount) {
                 printf("[거래처리] 잔액 한도 초과로 입금 거절\n");
                 PostFailedTrans(trans, auth->account_number, "잔액 한도 초과");
-                OSSemPost(AccountSem);
+                OSMutexPost(AccountMutex);
                 OSMemPut(AuthMem, auth);
                 continue;
             }
             accounts[acc_index].balance += trans->amount;
             long balance_after = accounts[acc_index].balance;
             SaveAccountsToFile("accounts.txt");
-            OSSemPost(AccountSem); // 계좌 정보 동기화
+            OSMutexPost(AccountMutex); // 계좌 정보 동기화
 
             trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
@@ -582,10 +586,10 @@ void TransactionTask(void *pdata) {
 
         // 잔액조회 선택
         else if(choice == 3){                           
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
+            OSMutexPend(AccountMutex, 0, &err); // 계좌 정보 동기화
             printf("[거래처리] 잔액조회를 선택하셨습니다.\n");
             printf("[거래처리] 현재 잔액: %ld원\n", accounts[acc_index].balance);
-            OSSemPost(AccountSem); // 계좌 정보 동기화
+            OSMutexPost(AccountMutex); // 계좌 정보 동기화
 
             trans->amount = 0; // 금액 없음
             trans->status = TX_SUCCESS;
@@ -631,13 +635,13 @@ void TransactionTask(void *pdata) {
                 continue;
             }
 
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
+            OSMutexPend(AccountMutex, 0, &err); // 계좌 정보 동기화
 
             // 잔액 부족
             if (trans->amount > accounts[acc_index].balance) {
                 printf("[거래처리] 잔액 부족으로 이체 실패\n");
                 PostFailedTrans(trans, auth->account_number, "이체 잔액 부족");
-                OSSemPost(AccountSem); // 계좌 정보 동기화
+                OSMutexPost(AccountMutex); // 계좌 정보 동기화
                 OSMemPut(AuthMem, auth);
                 continue;
             }
@@ -646,7 +650,7 @@ void TransactionTask(void *pdata) {
             if (accounts[target_index].balance > LONG_MAX - trans->amount) {
                 printf("[거래처리] 받는 계좌 잔액 한도 초과로 이체 실패\n");
                 PostFailedTrans(trans, auth->account_number, "받는 계좌 잔액 한도 초과");
-                OSSemPost(AccountSem);
+                OSMutexPost(AccountMutex);
                 OSMemPut(AuthMem, auth);
                 continue;
             }
@@ -656,7 +660,7 @@ void TransactionTask(void *pdata) {
             accounts[target_index].balance += trans->amount; // 입금 계좌에 금액 추가
             long balance_after = accounts[acc_index].balance;
             SaveAccountsToFile("accounts.txt");
-            OSSemPost(AccountSem); // 계좌 정보 동기화
+            OSMutexPost(AccountMutex); // 계좌 정보 동기화
 
             trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
@@ -690,7 +694,7 @@ void CashDispenserTask(void *pdata) {
             // (거래 Task의 확인과 차감 사이에 다른 거래가 끼어들어도 잔액이 음수가 되지 않도록)
             const char *reject_msg = NULL;
             OSSemPend(CashBoxSem, 0, &err);
-            OSSemPend(AccountSem, 0, &err);
+            OSMutexPend(AccountMutex, 0, &err);
             if (acc_index < 0) {
                 reject_msg = "계좌를 찾을 수 없습니다.";
             } else if (trans->amount > cash_stock) {
@@ -705,7 +709,7 @@ void CashDispenserTask(void *pdata) {
                 accounts[acc_index].daily_used += trans->amount;
                 SaveAccountsToFile("accounts.txt");
             }
-            OSSemPost(AccountSem);
+            OSMutexPost(AccountMutex);
             OSSemPost(CashBoxSem);
 
             if (reject_msg != NULL) {
@@ -778,11 +782,11 @@ void ResetTask(void *pdata) {
     INT8U err;
     while (1) {
         OSTimeDlyHMSM(0, 1, 0, 0);  // 시연을 위해 1분에 한 번씩 일일 사용액 초기화
-        OSResetDailyLimits(); // 커널 함수 호출, daily_used 초기화 (내부에서 AccountSem 사용)
+        OSResetDailyLimits(); // 커널 함수 호출, daily_used 초기화 (내부에서 AccountMutex 사용)
 
-        OSSemPend(AccountSem, 0, &err); // 저장 중 다른 Task가 계좌를 바꾸지 않도록
+        OSMutexPend(AccountMutex, 0, &err); // 저장 중 다른 Task가 계좌를 바꾸지 않도록
         SaveAccountsToFile("accounts.txt"); // 계좌 정보 파일 저장
-        OSSemPost(AccountSem);
+        OSMutexPost(AccountMutex);
     }
 }
 
@@ -792,8 +796,9 @@ int main(void) {
     OSInit();                               // uC/OS-II 커널 초기화
     LoadAccountsFromFile("accounts.txt");   // 계좌 정보 파일 로드
 
-    // 세마포어 생성
-    AccountSem = OSSemCreate(1);              // 계좌 정보 동기화
+    // Mutex, 세마포어 생성
+    INT8U err;
+    AccountMutex = OSMutexCreate(ACCOUNT_MUTEX_PIP, &err);  // 계좌 정보 동기화 (우선순위 상속)
     CashBoxSem = OSSemCreate(1);              // 현금 상자 동기화
 
     // 메시지 큐 생성
@@ -804,13 +809,12 @@ int main(void) {
     LogQ = OSQCreate(&logBuf[0], 10);                   // 거래 Task -> 로그 Task
     CashResultMbox = OSMboxCreate((void*)0);            // 현금 Task -> 거래 Task (출금 결과)
 
-    if (!AccountSem || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ || !CashResultMbox) {
-        printf("[시스템] 세마포어/메시지 큐 생성 실패\n");
+    if (!AccountMutex || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ || !CashResultMbox) {
+        printf("[시스템] Mutex/세마포어/메시지 큐 생성 실패\n");
         return 1;
     }
 
     // 메시지용 메모리 파티션 생성
-    INT8U err;
     CardMem  = OSMemCreate(CardBlocks,  CARD_BLOCKS,  sizeof(CardInfo),        &err);
     AuthMem  = OSMemCreate(AuthBlocks,  AUTH_BLOCKS,  sizeof(AuthResult),      &err);
     TransMem = OSMemCreate(TransBlocks, TRANS_BLOCKS, sizeof(TransactionInfo), &err);

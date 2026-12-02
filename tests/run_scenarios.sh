@@ -138,6 +138,20 @@ run T21_transfer_overflow "$CARD_OK" '2345\n4\n012345\n1000\n' 9 '012345 UserA 2
 123456 UserB 100000 100000 0 2345'
 check T21 '[ "$(field 012345 3)" = 2147483000 ] && [ "$(field 123456 3)" = 100000 ]' "받는 계좌 잔액 범위를 넘는 이체는 거절"
 
+# AccountMutex 우선순위 상속: LOW(10)가 쥔 Mutex를 HIGH(1)가 기다리면 LOW가 PIP(0)로 올라갔다가 반환 후 10으로 복귀
+mkdir -p "$WORK/pip"
+cp "$ROOT/tests/mutex_pip_check.c" "$SRC"/*.h "$SRC"/*.H "$WORK/pip/" 2>/dev/null
+cat > "$WORK/pip_build.bat" <<EOF
+@echo off
+call "$VSDEVCMD" -arch=x86 >nul
+cd /d "%~1"
+cl -nologo /MD /Ic:\\software\\ucos-II\\source /Ic:\\software\\ucos-II\\ports\\80x86\\win32\\vc\\src /I. mutex_pip_check.c c:\\software\\ucos-II\\source\\ucos_ii.c c:\\software\\ucos-II\\ports\\80x86\\win32\\vc\\src\\pc.c c:\\software\\ucos-II\\ports\\80x86\\win32\\vc\\src\\os_cpu_c.c winmm.lib user32.lib
+EOF
+cmd //c "$(cygpath -w "$WORK/pip_build.bat")" "$(cygpath -w "$WORK/pip")" > "$WORK/pip/build.log" 2>&1
+CUR="$WORK/pip"
+( cd "$CUR" && timeout 15 ./mutex_pip_check.exe > out.txt 2>&1 )
+check T23 'grep -q "LOW_PRIO_BEFORE=10" "$CUR/out.txt" && grep -q "LOW_PRIO_WHILE_HIGH_WAITS=0" "$CUR/out.txt" && grep -q "LOW_PRIO_AFTER=10" "$CUR/out.txt"' "AccountMutex 우선순위 상속: 대기 중 LOW 10 → 0, 반환 후 10"
+
 if [ "$SLOW" = 1 ]; then
     run T19_daily_reset "$CARD_OK" '' 70 '123456 UserB 100000 100000 40000 2345'
     check T19 '[ "$(field 123456 5)" = 0 ]' "1분 뒤 ResetTask가 일일 사용액을 0으로 초기화"

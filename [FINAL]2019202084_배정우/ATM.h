@@ -18,6 +18,6 @@ typedef struct {
 // 외부 변수 선언 (정의는 .c 파일에 있음)
 extern AccountInfo accounts[MAX_ACCOUNTS];
 extern int account_count;
-extern OS_EVENT *AccountSem;
+extern OS_EVENT *AccountMutex;
 
 #endif
