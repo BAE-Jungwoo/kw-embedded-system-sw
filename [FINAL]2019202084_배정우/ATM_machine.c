@@ -24,6 +24,8 @@ OS_EVENT *LogQ;
 OS_EVENT *AccountSem;
 OS_EVENT *CashBoxSem;
 
+static long cash_stock = 200000;  // ATM 내부의 현금량 (CashBoxSem으로 보호, 출금할 때마다 줄어듦)
+
 // 구조체 정의
 typedef struct {
     char card_number[9];        // 카드 번호
@@ -439,16 +441,17 @@ void TransactionTask(void *pdata) {
                 continue;
             }
 
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
+            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화 (변경과 파일 저장을 한 번에)
             accounts[acc_index].balance += trans->amount;
+            long balance_after = accounts[acc_index].balance;
+            SaveAccountsToFile("accounts.txt");
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
             trans->status = 1; // 성공
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
-            SaveAccountsToFile("accounts.txt");
-                
+
             printf("[거래처리] %ld원 입금 완료. 현재 잔액: %ld원\n",
-                   trans->amount, accounts[acc_index].balance);
+                   trans->amount, balance_after);
 
             OSQPost(LogQ, (void*)trans); // LogTask로 전달
         }
@@ -516,14 +519,15 @@ void TransactionTask(void *pdata) {
             // 이체 처리
             accounts[acc_index].balance -= trans->amount; // 출금 계좌에 금액 차감
             accounts[target_index].balance += trans->amount; // 입금 계좌에 금액 추가
+            long balance_after = accounts[acc_index].balance;
+            SaveAccountsToFile("accounts.txt");
             OSSemPost(AccountSem); // 계좌 정보 동기화
-            
+
             trans->status = 1; // 성공
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
-            SaveAccountsToFile("accounts.txt");
 
             printf("[거래처리] %ld원 이체 완료. 현재 잔액: %ld원\n",
-                   trans->amount, accounts[acc_index].balance);
+                   trans->amount, balance_after);
 
             OSQPost(LogQ, (void*)trans); // LogTask로 전달
         }
@@ -541,8 +545,6 @@ void CashDispenserTask(void *pdata) {
         // 거래 Task로부터 출금 요청 수신
         msg = OSQPend(TransToCashQ, 0, &err);
         TransactionInfo *trans = (TransactionInfo*)msg;
-        
-        long cash_stock = 200000;  // ATM 내부의 현금량
 
         // 출금일 때만 현금 출납 처리
         if (trans->transaction_type == 0) {
@@ -555,31 +557,38 @@ void CashDispenserTask(void *pdata) {
                 }
             }
 
-            OSSemPend(CashBoxSem, 0, &err); // 현금 상자 동기화
+            // 현금 상자 → 계좌 순서로 잠그고, 차감 직전에 잔액/한도를 다시 확인
+            // (거래 Task의 확인과 차감 사이에 다른 거래가 끼어들어도 잔액이 음수가 되지 않도록)
+            const char *reject_msg = NULL;
+            OSSemPend(CashBoxSem, 0, &err);
+            OSSemPend(AccountSem, 0, &err);
+            if (acc_index < 0) {
+                reject_msg = "계좌를 찾을 수 없습니다.";
+            } else if (trans->amount > cash_stock) {
+                reject_msg = "ATM 현금 부족";
+            } else if (trans->amount > accounts[acc_index].balance) {
+                reject_msg = "잔액 부족";
+            } else if (accounts[acc_index].daily_used + trans->amount > accounts[acc_index].daily_withdraw_limit) {
+                reject_msg = "일일 출금 한도 초과";
+            } else {
+                cash_stock -= trans->amount;                       // ATM 내 현금 차감
+                accounts[acc_index].balance -= trans->amount;      // 계좌에서 출금액 차감
+                accounts[acc_index].daily_used += trans->amount;
+                SaveAccountsToFile("accounts.txt");
+            }
+            OSSemPost(AccountSem);
+            OSSemPost(CashBoxSem);
 
-            // 현금 부족 시 처리 거부
-            if (trans->amount > cash_stock) {
-                printf("[현금출납] 현금 부족! 관리자 호출 필요\n");
-                PostFailedTrans(trans, trans->account_number, "ATM 현금 부족");
-                OSSemPost(CashBoxSem); // 현금 상자 동기화
+            if (reject_msg != NULL) {
+                if (strcmp(reject_msg, "ATM 현금 부족") == 0) printf("[현금출납] 현금 부족! 관리자 호출 필요\n");
+                else printf("[현금출납] %s → 출금 취소\n", reject_msg);
+                PostFailedTrans(trans, trans->account_number, reject_msg);
                 continue;
             }
 
-            // ATM 내 현금 차감
-            cash_stock -= trans->amount;
-            
-            // 계좌에서 출금액 차감
-            OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
-            accounts[acc_index].balance -= trans->amount;
-            accounts[acc_index].daily_used += trans->amount;
-            SaveAccountsToFile("accounts.txt");
-            OSSemPost(AccountSem); // 계좌 정보 동기화
-
             printf("[현금출납] 현금 준비 중... %ld원 출금 완료\n", trans->amount);
-        
             trans->status = 1; // 성공
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
-            OSSemPost(CashBoxSem); // 현금 상자 동기화
         }
         OSQPost(LogQ, (void*)trans); // LogTask로 전달
     }
@@ -633,10 +642,14 @@ void LogTask(void *pdata) {
 // 일일 사용액 초기화 Task
 // 일정 시간(1분)마다 모든 계좌의 일일 사용액을 초기화하고 파일에 저장
 void ResetTask(void *pdata) {
+    INT8U err;
     while (1) {
         OSTimeDlyHMSM(0, 1, 0, 0);  // 시연을 위해 1분에 한 번씩 일일 사용액 초기화
-        OSResetDailyLimits(); // 커널 함수 호출, daily_used 초기화
+        OSResetDailyLimits(); // 커널 함수 호출, daily_used 초기화 (내부에서 AccountSem 사용)
+
+        OSSemPend(AccountSem, 0, &err); // 저장 중 다른 Task가 계좌를 바꾸지 않도록
         SaveAccountsToFile("accounts.txt"); // 계좌 정보 파일 저장
+        OSSemPost(AccountSem);
     }
 }
 
