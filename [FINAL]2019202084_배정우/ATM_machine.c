@@ -4,6 +4,7 @@
 
 #define TASK_STK_SIZE 512
 #define MAX_ACCOUNTS 10
+#define TIMESTAMP_SIZE 20   // "YYYY-MM-DD HH:MM" + 여유
 #define MAX_TRANSACTION_AMOUNT 10000000L   // 1회 거래 금액 상한 (32비트 long 오버플로 방지)
 
 // 각 task가 사용할 Stack 공간 정의 
@@ -38,7 +39,7 @@ typedef struct {
     char account_number[7];     // 계좌 번호
     int transaction_type;       // 거래 종류 (0:출금, 1:입금, 2:조회, 3:이체)
     long amount;                // 거래 금액
-    char transaction_time[20];  // 거래 시간
+    char transaction_time[TIMESTAMP_SIZE];  // 거래 시간
     int status;                 // 상태 (0:진행중, 1:완료, 2:실패)
     char error_msg[50];         // 에러 메시지
 } TransactionInfo;
@@ -125,7 +126,7 @@ int IsCardExpired(const char *expire_date) {
 void GetTimestamp(char *buf) {
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
-    strftime(buf, 30, "%Y-%m-%d %H:%M", t);
+    strftime(buf, TIMESTAMP_SIZE, "%Y-%m-%d %H:%M", t);
 }
 
 
@@ -202,8 +203,7 @@ void SaveAccountsToFile(const char* filename) {
 
 // 거래 실패 메시지를 로그 큐에 추가하는 함수
 void PostFailedTrans(TransactionInfo *trans, const char* account_number, const char* err_msg) {
-    trans->amount = 0;
-    strcpy(trans->account_number, account_number);
+    strcpy(trans->account_number, account_number); // 요청 금액은 그대로 두어 로그에 남김
     strcpy(trans->error_msg, err_msg);
     trans->status = 2; // 실패 상태
     GetTimestamp(trans->transaction_time);
@@ -505,6 +505,14 @@ void TransactionTask(void *pdata) {
                 continue;
             }
 
+            // 자기 계좌로의 이체는 거절
+            if (target_index == acc_index) {
+                printf("[거래처리] 본인 계좌로는 이체할 수 없습니다.\n");
+                PostFailedTrans(trans, auth->account_number, "본인 계좌로 이체 불가");
+                free(auth);
+                continue;
+            }
+
             OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
 
             // 잔액 부족
@@ -632,7 +640,8 @@ void LogTask(void *pdata) {
 
         fclose(log_fp);
 
-        printf("[시스템] 거래가 완료되었습니다. 카드를 회수하세요.\n");
+        if (trans->status == 1) printf("[시스템] 거래가 완료되었습니다. 카드를 회수하세요.\n");
+        else printf("[시스템] 거래가 취소되었습니다. 카드를 회수하세요.\n");
 
         free(trans); // 거래 정보 동적 할당 해제
         OSTimeDlyHMSM(0, 0, 0, 500);
