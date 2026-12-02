@@ -131,6 +131,13 @@ check T17 '[ "$(grep -c . "$CUR/accounts.txt")" -eq 3 ] && [ "$(awk "\$1==\"0123
 run T18_wrong_pin "$CARD_OK" '1111\n2222\n3333\n' 9
 check T18 '[ "$(count "3회 실패" out.txt)" -eq 1 ] && [ "$(count "인증 중... 성공" out.txt)" -eq 0 ]' "PIN 3회 오류 시 카드 반환"
 
+run T20_deposit_overflow "$CARD_OK" '2345\n2\n1000\n' 9 '123456 UserB 2147483000 100000 0 2345'
+check T20 '[ "$(field 123456 3)" = 2147483000 ]' "32비트 잔액 범위를 넘는 입금은 거절 (현재 $(field 123456 3))"
+
+run T21_transfer_overflow "$CARD_OK" '2345\n4\n012345\n1000\n' 9 '012345 UserA 2147483000 100000 0 1234
+123456 UserB 100000 100000 0 2345'
+check T21 '[ "$(field 012345 3)" = 2147483000 ] && [ "$(field 123456 3)" = 100000 ]' "받는 계좌 잔액 범위를 넘는 이체는 거절"
+
 if [ "$SLOW" = 1 ]; then
     run T19_daily_reset "$CARD_OK" '' 70 '123456 UserB 100000 100000 40000 2345'
     check T19 '[ "$(field 123456 5)" = 0 ]' "1분 뒤 ResetTask가 일일 사용액을 0으로 초기화"

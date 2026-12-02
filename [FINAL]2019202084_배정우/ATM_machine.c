@@ -1,6 +1,7 @@
 ﻿#include "includes.h"
 #include "ATM.h"
 #include <errno.h>
+#include <limits.h>
 
 #define TASK_STK_SIZE 512
 #define TIMESTAMP_SIZE 20   // "YYYY-MM-DD HH:MM" + 여유
@@ -267,7 +268,8 @@ void SaveAccountsToFile(const char* filename) {
 
 // 거래 실패 메시지를 로그 큐에 추가하는 함수
 void PostFailedTrans(TransactionInfo *trans, const char* account_number, const char* err_msg) {
-    strcpy(trans->account_number, account_number); // 요청 금액은 그대로 두어 로그에 남김
+    if (trans->account_number != account_number)   // 같은 버퍼끼리 strcpy 하지 않도록
+        strcpy(trans->account_number, account_number); // 요청 금액은 그대로 두어 로그에 남김
     strcpy(trans->error_msg, err_msg);
     trans->status = TX_FAILED;
     GetTimestamp(trans->transaction_time);
@@ -449,7 +451,8 @@ void TransactionTask(void *pdata) {
             free(auth);
             continue;
         }
-        trans->transaction_type = (int)choice - 1;
+        // 메뉴 번호가 1~4일 때만 거래 종류로 변환 (그 외는 -1 → 로그에 "알 수 없음")
+        trans->transaction_type = (menu_result == 1 && choice >= 1 && choice <= 4) ? (int)choice - 1 : -1;
         trans->status = TX_PENDING;
         strcpy(trans->error_msg, ""); // 기본 에러 메시지
         strcpy(trans->account_number, auth->account_number);
@@ -522,6 +525,13 @@ void TransactionTask(void *pdata) {
             }
 
             OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화 (변경과 파일 저장을 한 번에)
+            if (accounts[acc_index].balance > LONG_MAX - trans->amount) {
+                printf("[거래처리] 잔액 한도 초과로 입금 거절\n");
+                PostFailedTrans(trans, auth->account_number, "잔액 한도 초과");
+                OSSemPost(AccountSem);
+                free(auth);
+                continue;
+            }
             accounts[acc_index].balance += trans->amount;
             long balance_after = accounts[acc_index].balance;
             SaveAccountsToFile("accounts.txt");
@@ -594,6 +604,15 @@ void TransactionTask(void *pdata) {
                 printf("[거래처리] 잔액 부족으로 이체 실패\n");
                 PostFailedTrans(trans, auth->account_number, "이체 잔액 부족");
                 OSSemPost(AccountSem); // 계좌 정보 동기화
+                free(auth);
+                continue;
+            }
+
+            // 받는 계좌 잔액이 long 범위를 넘으면 실패
+            if (accounts[target_index].balance > LONG_MAX - trans->amount) {
+                printf("[거래처리] 받는 계좌 잔액 한도 초과로 이체 실패\n");
+                PostFailedTrans(trans, auth->account_number, "받는 계좌 잔액 한도 초과");
+                OSSemPost(AccountSem);
                 free(auth);
                 continue;
             }
