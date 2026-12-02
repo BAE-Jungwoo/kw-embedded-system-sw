@@ -3,7 +3,6 @@
 #include <errno.h>
 
 #define TASK_STK_SIZE 512
-#define MAX_ACCOUNTS 10
 #define TIMESTAMP_SIZE 20   // "YYYY-MM-DD HH:MM" + 여유
 #define MAX_TRANSACTION_AMOUNT 10000000L   // 1회 거래 금액 상한 (32비트 long 오버플로 방지)
 
@@ -27,6 +26,21 @@ OS_EVENT *CashBoxSem;
 
 static long cash_stock = 200000;  // ATM 내부의 현금량 (CashBoxSem으로 보호, 출금할 때마다 줄어듦)
 
+// 거래 종류 (메뉴 번호 - 1)
+typedef enum {
+    TRANS_WITHDRAW = 0,     // 출금
+    TRANS_DEPOSIT,          // 입금
+    TRANS_BALANCE,          // 잔액조회
+    TRANS_TRANSFER          // 이체
+} TransType;
+
+// 거래 상태
+typedef enum {
+    TX_PENDING = 0,     // 진행중
+    TX_SUCCESS,         // 성공
+    TX_FAILED           // 실패
+} TransStatus;
+
 // 구조체 정의
 typedef struct {
     char card_number[9];        // 카드 번호
@@ -37,10 +51,10 @@ typedef struct {
 
 typedef struct {
     char account_number[7];     // 계좌 번호
-    int transaction_type;       // 거래 종류 (0:출금, 1:입금, 2:조회, 3:이체)
+    int transaction_type;       // 거래 종류 (TransType)
     long amount;                // 거래 금액
     char transaction_time[TIMESTAMP_SIZE];  // 거래 시간
-    int status;                 // 상태 (0:진행중, 1:완료, 2:실패)
+    int status;                 // 상태 (TransStatus)
     char error_msg[50];         // 에러 메시지
 } TransactionInfo;
 
@@ -89,6 +103,27 @@ void LoadAccountsFromFile(const char* filename) {
 }
 
 
+// 계좌 번호로 accounts 배열의 인덱스를 찾는 함수 (없으면 -1)
+int FindAccountIndex(const char *account_number) {
+    for (int i = 0; i < account_count; i++) {
+        if (strcmp(accounts[i].account_number, account_number) == 0)
+            return i;
+    }
+    return -1;
+}
+
+
+// 큐에 메시지를 보내는 함수: 큐가 가득 차 실패하면 메시지 메모리를 해제
+int PostMsg(OS_EVENT *queue, void *msg) {
+    if (OSQPost(queue, msg) != OS_NO_ERR) {
+        printf("[시스템] 메시지 큐가 가득 차 요청을 처리하지 못했습니다.\n");
+        free(msg);
+        return 0;
+    }
+    return 1;
+}
+
+
 // 카드-계좌 매핑 함수
 int FindAccountByCard(CardInfo *card) {
     FILE *fp = fopen("card_map.txt", "r");
@@ -101,11 +136,7 @@ int FindAccountByCard(CardInfo *card) {
         if (sscanf(line, "%8s %6s", card_no, acc_no) != 2) continue; // 빈 줄/형식 오류 건너뜀
         if (strcmp(card->card_number, card_no) == 0) {
             fclose(fp);
-            for (int i = 0; i < account_count; i++) {
-                if (strcmp(accounts[i].account_number, acc_no) == 0)
-                    return i;
-            }
-            return -1;
+            return FindAccountIndex(acc_no);
         }
     }
     fclose(fp);
@@ -129,6 +160,29 @@ int IsCardExpired(const char *expire_date) {
     if (year < curr_year) return 1;
     if (year == curr_year && month < curr_month) return 1;
     return 0;
+}
+
+
+// 거래 종류를 로그용 문자열로 바꾸는 함수
+const char *TransTypeName(int type) {
+    switch (type) {
+    case TRANS_WITHDRAW: return "출금";
+    case TRANS_DEPOSIT:  return "입금";
+    case TRANS_BALANCE:  return "잔액조회";
+    case TRANS_TRANSFER: return "이체";
+    default:             return "알 수 없음";
+    }
+}
+
+
+// 거래 상태를 로그용 문자열로 바꾸는 함수
+const char *TransStatusName(int status) {
+    switch (status) {
+    case TX_PENDING: return "진행중";
+    case TX_SUCCESS: return "성공";
+    case TX_FAILED:  return "실패";
+    default:             return "알 수 없음";
+    }
 }
 
 
@@ -215,9 +269,9 @@ void SaveAccountsToFile(const char* filename) {
 void PostFailedTrans(TransactionInfo *trans, const char* account_number, const char* err_msg) {
     strcpy(trans->account_number, account_number); // 요청 금액은 그대로 두어 로그에 남김
     strcpy(trans->error_msg, err_msg);
-    trans->status = 2; // 실패 상태
+    trans->status = TX_FAILED;
     GetTimestamp(trans->transaction_time);
-    OSQPost(LogQ, (void*)trans); // LogTask로 전송
+    PostMsg(LogQ, trans); // LogTask로 전송
 }
 
 
@@ -228,6 +282,11 @@ void CardReaderTask(void *pdata) {
     srand((unsigned)time(NULL)); // 랜덤 카드 선택용 시드 (rand 상태는 스레드마다 따로라 이 Task에서 한 번만 설정)
     while (1) {
         CardInfo *card = (CardInfo*)malloc(sizeof(CardInfo)); // 카드 정보를 저장할 구조체 동적 할당
+        if (card == NULL) {
+            printf("[시스템] 메모리 부족\n");
+            OSTimeDlyHMSM(0,0,3,0);
+            continue;
+        }
         printf("\n=== ATM 기계 시뮬레이션 ===\n");
 
         // 카드 정보 자동 설정
@@ -277,7 +336,7 @@ void CardReaderTask(void *pdata) {
         }
 
         printf("[카드인식] 카드 정보 읽는 중... 완료\n");
-        OSQPost(CardToAuthQ, (void*)card); // 인증 Task로 전송
+        PostMsg(CardToAuthQ, card); // 인증 Task로 전송
         OSTimeDlyHMSM(0,0,5,0); // 5초 대기
     }
 }
@@ -351,10 +410,15 @@ void AuthTask(void *pdata) {
 
         // 인증 결과를 AuthResult 구조체에 저장 후, TransactionTask로 전송
         AuthResult *result = (AuthResult*)malloc(sizeof(AuthResult));
+        if (result == NULL) {
+            printf("[시스템] 메모리 부족 → 카드 반환\n");
+            free(card);
+            continue;
+        }
         strcpy(result->account_number, accounts[acc_index].account_number);
         result->auth_ok = 1;
 
-        OSQPost(AuthToTransQ, (void*)result);  // 인증 성공 결과를 TransactionTask로 전송
+        PostMsg(AuthToTransQ, result);  // 인증 성공 결과를 TransactionTask로 전송
         free(card); // 카드 정보 메모리 해제
     }
 }
@@ -380,19 +444,18 @@ void TransactionTask(void *pdata) {
 
         // 거래 정보 초기화 (calloc으로 금액 등을 0으로 시작)
         TransactionInfo *trans = (TransactionInfo*)calloc(1, sizeof(TransactionInfo));
+        if (trans == NULL) {
+            printf("[시스템] 메모리 부족 → 거래 취소\n");
+            free(auth);
+            continue;
+        }
         trans->transaction_type = (int)choice - 1;
-        trans->status = 0; // 진행 중인 상태
+        trans->status = TX_PENDING;
         strcpy(trans->error_msg, ""); // 기본 에러 메시지
         strcpy(trans->account_number, auth->account_number);
 
         // 계좌 인덱스 탐색
-        int acc_index = -1;
-        for (int i = 0; i < account_count; i++) {
-            if (strcmp(accounts[i].account_number, auth->account_number) == 0) {
-                acc_index = i;
-                break;
-            }
-        }
+        int acc_index = FindAccountIndex(auth->account_number);
 
         // 계좌를 찾을 수 없으면 거래 거절
         if (acc_index == -1) {
@@ -443,8 +506,8 @@ void TransactionTask(void *pdata) {
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
             // 여기서 계좌 차감하지 않고 출금 Task로 넘기기
-            trans->status = 0; // 진행 중인 상태
-            OSQPost(TransToCashQ, (void*)trans); // 출금 Task로 전달
+            trans->status = TX_PENDING;
+            PostMsg(TransToCashQ, trans); // 출금 Task로 전달
         }
 
         // 입금 선택
@@ -464,13 +527,13 @@ void TransactionTask(void *pdata) {
             SaveAccountsToFile("accounts.txt");
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
-            trans->status = 1; // 성공
+            trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
 
             printf("[거래처리] %ld원 입금 완료. 현재 잔액: %ld원\n",
                    trans->amount, balance_after);
 
-            OSQPost(LogQ, (void*)trans); // LogTask로 전달
+            PostMsg(LogQ, trans); // LogTask로 전달
         }
 
         // 잔액조회 선택
@@ -481,10 +544,10 @@ void TransactionTask(void *pdata) {
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
             trans->amount = 0; // 금액 없음
-            trans->status = 1; // 성공
+            trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
 
-            OSQPost(LogQ, (void*)trans); // LogTask로 전달
+            PostMsg(LogQ, trans); // LogTask로 전달
         }
 
         // 이체 선택            
@@ -507,13 +570,7 @@ void TransactionTask(void *pdata) {
             }
 
             // 이체 대상 계좌 찾기
-            int target_index = -1;
-            for (int i = 0; i < account_count; i++) {
-                if (strcmp(accounts[i].account_number, target_account) == 0) {
-                    target_index = i;
-                    break;
-                }
-            }
+            int target_index = FindAccountIndex(target_account);
 
             if (target_index == -1) {
                 printf("[거래처리] 이체 대상 계좌가 존재하지 않습니다.\n");
@@ -548,13 +605,13 @@ void TransactionTask(void *pdata) {
             SaveAccountsToFile("accounts.txt");
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
-            trans->status = 1; // 성공
+            trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
 
             printf("[거래처리] %ld원 이체 완료. 현재 잔액: %ld원\n",
                    trans->amount, balance_after);
 
-            OSQPost(LogQ, (void*)trans); // LogTask로 전달
+            PostMsg(LogQ, trans); // LogTask로 전달
         }
         free(auth); // 메모리 해제
     }
@@ -572,15 +629,9 @@ void CashDispenserTask(void *pdata) {
         TransactionInfo *trans = (TransactionInfo*)msg;
 
         // 출금일 때만 현금 출납 처리
-        if (trans->transaction_type == 0) {
+        if (trans->transaction_type == TRANS_WITHDRAW) {
             // 계좌 인덱스 탐색
-            int acc_index = -1;
-            for (int i = 0; i < account_count; i++) {
-                if (strcmp(accounts[i].account_number, trans->account_number) == 0) {
-                    acc_index = i;
-                    break;
-                }
-            }
+            int acc_index = FindAccountIndex(trans->account_number);
 
             // 현금 상자 → 계좌 순서로 잠그고, 차감 직전에 잔액/한도를 다시 확인
             // (거래 Task의 확인과 차감 사이에 다른 거래가 끼어들어도 잔액이 음수가 되지 않도록)
@@ -612,10 +663,10 @@ void CashDispenserTask(void *pdata) {
             }
 
             printf("[현금출납] 현금 준비 중... %ld원 출금 완료\n", trans->amount);
-            trans->status = 1; // 성공
+            trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
         }
-        OSQPost(LogQ, (void*)trans); // LogTask로 전달
+        PostMsg(LogQ, trans); // LogTask로 전달
     }
 }
 
@@ -642,22 +693,19 @@ void LogTask(void *pdata) {
         fprintf(log_fp, "[거래기록]\n");
         fprintf(log_fp, "계좌번호    : %s\n", trans->account_number);
         fprintf(log_fp, "거래종류    : %s\n",
-                trans->transaction_type == 0 ? "출금" :
-                trans->transaction_type == 1 ? "입금" :
-                trans->transaction_type == 2 ? "잔액조회" : "이체");
+                TransTypeName(trans->transaction_type));
         fprintf(log_fp, "거래금액    : %ld원\n", trans->amount);
         fprintf(log_fp, "거래시간    : %s\n", trans->transaction_time);
         fprintf(log_fp, "상태        : %s\n",
-                trans->status == 0 ? "진행중" :
-                trans->status == 1 ? "성공" : "실패");
-        if (trans->status == 2) {
+                TransStatusName(trans->status));
+        if (trans->status == TX_FAILED) {
             fprintf(log_fp, "에러메시지  : %s\n", trans->error_msg);
         }
         fprintf(log_fp, "-----------------------------------\n");
 
         fclose(log_fp);
 
-        if (trans->status == 1) printf("[시스템] 거래가 완료되었습니다. 카드를 회수하세요.\n");
+        if (trans->status == TX_SUCCESS) printf("[시스템] 거래가 완료되었습니다. 카드를 회수하세요.\n");
         else printf("[시스템] 거래가 취소되었습니다. 카드를 회수하세요.\n");
 
         free(trans); // 거래 정보 동적 할당 해제
@@ -695,6 +743,11 @@ int main(void) {
     AuthToTransQ = OSQCreate(&authBuf[0], 3);           // 인증 Task -> 거래 Task
     TransToCashQ = OSQCreate(&transBuf[0], 3);          // 거래 Task -> 현금 Task
     LogQ = OSQCreate(&logBuf[0], 10);                   // 거래 Task & 현금 Task -> 로그 Task
+
+    if (!AccountSem || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ) {
+        printf("[시스템] 세마포어/메시지 큐 생성 실패\n");
+        return 1;
+    }
 
     // 태스크 생성
     OSTaskCreate(CardReaderTask, 0, &CardTaskStk[TASK_STK_SIZE-1], 6);      // 카드 인식
