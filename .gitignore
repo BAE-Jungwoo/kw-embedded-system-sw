@@ -1,0 +1,9 @@
+# 빌드 산출물
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.manifest
+
+# 실행 중 생성되는 거래 기록
+log.txt
