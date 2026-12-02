@@ -1,8 +1,10 @@
 ﻿#include "includes.h"
 #include "ATM.h"
+#include <errno.h>
 
 #define TASK_STK_SIZE 512
 #define MAX_ACCOUNTS 10
+#define MAX_TRANSACTION_AMOUNT 10000000L   // 1회 거래 금액 상한 (32비트 long 오버플로 방지)
 
 // 각 task가 사용할 Stack 공간 정의 
 OS_STK CardTaskStk[TASK_STK_SIZE];
@@ -125,6 +127,55 @@ void GetTimestamp(char *buf) {
 }
 
 
+// 표준 입력에서 한 줄을 읽고 개행을 지우는 함수
+// 반환값: 1 정상, 0 입력 끝(EOF), -1 버퍼보다 긴 입력 (남은 글자는 버려서 다음 입력에 섞이지 않게 함)
+int ReadLine(char *buf, int size) {
+    if (fgets(buf, size, stdin) == NULL) {
+        buf[0] = '\0';
+        return 0;
+    }
+
+    size_t len = strcspn(buf, "\r\n");
+    if (buf[len] == '\0' && !feof(stdin)) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF);
+        buf[0] = '\0';
+        return -1;
+    }
+    buf[len] = '\0';
+    return 1;
+}
+
+
+// 한 줄을 읽어 정수로 바꾸는 함수
+// 반환값: 1 정상, 0 입력 끝(EOF), -1 숫자가 아니거나 범위를 벗어난 입력
+int ReadLong(long *value) {
+    char buf[32];
+    char *end;
+    int result = ReadLine(buf, sizeof(buf));
+    if (result <= 0) return result;
+
+    errno = 0;
+    long parsed = strtol(buf, &end, 10);
+    if (end == buf || *end != '\0' || errno == ERANGE) return -1;
+
+    *value = parsed;
+    return 1;
+}
+
+
+// 거래 금액을 입력받는 함수: 1원 이상 MAX_TRANSACTION_AMOUNT 이하만 허용
+int ReadAmount(long *amount) {
+    long value;
+    int result = ReadLong(&value);
+    if (result <= 0) return result;
+    if (value <= 0 || value > MAX_TRANSACTION_AMOUNT) return -1;
+
+    *amount = value;
+    return 1;
+}
+
+
 // 계좌 데이터를 파일로 저장하는 함수
 void SaveAccountsToFile(const char* filename) {
     FILE *fp = fopen(filename, "w");
@@ -236,8 +287,7 @@ void AuthTask(void *pdata) {
 
         while (attempt < 3) {
             printf("[PIN인증] PIN 번호 4자리를 입력하세요: ");
-            fgets(pin_input, sizeof(pin_input), stdin);
-            pin_input[strcspn(pin_input, "\n")] = 0; // 입력 버퍼에서 개행 문자 제거
+            if (ReadLine(pin_input, sizeof(pin_input)) == 0) break; // 입력 끝: 이전 입력을 재사용하지 않고 인증 중단
 
             // 입력된 PIN이 4자리가 아니면 실패
             if (strlen(pin_input) != 4) {
@@ -249,7 +299,7 @@ void AuthTask(void *pdata) {
             // 입력된 PIN이 숫자가 아니면 실패
             int is_digit = 1;
             for (int i = 0; i < 4; i++) {
-                if (!isdigit(pin_input[i])) {
+                if (!isdigit((unsigned char)pin_input[i])) {
                     is_digit = 0;
                     break;
                 }
@@ -272,7 +322,8 @@ void AuthTask(void *pdata) {
 
         // 3회 실패 시 카드 반환
         if (!auth_success) {
-            printf("[PIN인증] 3회 실패 → 카드 반환\n");
+            if (attempt < 3) printf("\n[PIN인증] 입력이 없어 카드 반환\n");
+            else printf("[PIN인증] 3회 실패 → 카드 반환\n");
             free(card);
             continue;
         }
@@ -304,13 +355,13 @@ void TransactionTask(void *pdata) {
         // 사용자에게 거래 선택 요청
         printf("[거래처리] 거래 메뉴를 선택하세요\n");
         printf("           1. 출금  2. 입금  3. 잔액조회  4. 이체\n");
-        int choice;
+        long choice = 0;
         printf("[거래처리] 선택: ");
-        scanf("%d", &choice); getchar();
+        int menu_result = ReadLong(&choice);
 
-        // 거래 정보 초기화
-        TransactionInfo *trans = (TransactionInfo*)malloc(sizeof(TransactionInfo));
-        trans->transaction_type = choice - 1;
+        // 거래 정보 초기화 (calloc으로 금액 등을 0으로 시작)
+        TransactionInfo *trans = (TransactionInfo*)calloc(1, sizeof(TransactionInfo));
+        trans->transaction_type = (int)choice - 1;
         trans->status = 0; // 진행 중인 상태
         strcpy(trans->error_msg, ""); // 기본 에러 메시지
         strcpy(trans->account_number, auth->account_number);
@@ -332,11 +383,24 @@ void TransactionTask(void *pdata) {
             continue;
         }
 
+        // 메뉴 입력이 숫자가 아니거나 1~4 밖이면 거래 취소
+        if (menu_result != 1 || choice < 1 || choice > 4) {
+            printf("[거래처리] 잘못된 메뉴 선택 → 거래 취소\n");
+            PostFailedTrans(trans, auth->account_number, "잘못된 메뉴 선택");
+            free(auth);
+            continue;
+        }
+
         // 출금 선택
-        if (choice == 1) {                              
+        if (choice == 1) {
             printf("[거래처리] 출금을 선택하셨습니다.\n");
             printf("[거래처리] 출금액을 입력하세요: ");
-            scanf("%ld", &trans->amount); getchar();
+            if (ReadAmount(&trans->amount) != 1) {
+                printf("[거래처리] 잘못된 금액 → 거래 취소\n");
+                PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
+                free(auth);
+                continue;
+            }
 
             OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
             // 잔액 부족
@@ -368,8 +432,13 @@ void TransactionTask(void *pdata) {
         else if(choice == 2){                           
             printf("[거래처리] 입금을 선택하셨습니다.\n");
             printf("[거래처리] 입금액을 입력하세요: ");
-            scanf("%ld", &trans->amount); getchar();
-            
+            if (ReadAmount(&trans->amount) != 1) {
+                printf("[거래처리] 잘못된 금액 → 거래 취소\n");
+                PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
+                free(auth);
+                continue;
+            }
+
             OSSemPend(AccountSem, 0, &err); // 계좌 정보 동기화
             accounts[acc_index].balance += trans->amount;
             OSSemPost(AccountSem); // 계좌 정보 동기화
@@ -401,11 +470,21 @@ void TransactionTask(void *pdata) {
         // 이체 선택            
         else if(choice == 4){                           
             printf("[거래처리] 이체를 선택하셨습니다.\n");
-            char target_account[7];
+            char target_account[16];
             printf("[거래처리] 이체 대상 계좌번호 입력: ");
-            scanf("%s", target_account); getchar();
+            if (ReadLine(target_account, sizeof(target_account)) != 1 || strlen(target_account) != 6) {
+                printf("[거래처리] 계좌번호는 6자리여야 합니다 → 거래 취소\n");
+                PostFailedTrans(trans, auth->account_number, "잘못된 계좌번호 입력");
+                free(auth);
+                continue;
+            }
             printf("[거래처리] 이체액을 입력하세요: ");
-            scanf("%ld", &trans->amount); getchar();
+            if (ReadAmount(&trans->amount) != 1) {
+                printf("[거래처리] 잘못된 금액 → 거래 취소\n");
+                PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
+                free(auth);
+                continue;
+            }
 
             // 이체 대상 계좌 찾기
             int target_index = -1;
