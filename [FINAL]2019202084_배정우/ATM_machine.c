@@ -20,6 +20,7 @@ OS_EVENT *CardToAuthQ;
 OS_EVENT *AuthToTransQ;
 OS_EVENT *TransToCashQ;
 OS_EVENT *LogQ;
+OS_EVENT *CashResultMbox;   // 현금 Task -> 거래 Task 출금 결과 회신용 메일박스
 
 // 공유 자원 보호를 위한 세마포어
 OS_EVENT *AccountSem;
@@ -278,13 +279,19 @@ void SaveAccountsToFile(const char* filename) {
 }
 
 
-// 거래 실패 메시지를 로그 큐에 추가하는 함수
-void PostFailedTrans(TransactionInfo *trans, const char* account_number, const char* err_msg) {
+// 거래를 실패 상태로 표시하는 함수 (요청 금액은 그대로 두어 로그에 남김)
+void MarkFailed(TransactionInfo *trans, const char* account_number, const char* err_msg) {
     if (trans->account_number != account_number)   // 같은 버퍼끼리 strcpy 하지 않도록
-        strcpy(trans->account_number, account_number); // 요청 금액은 그대로 두어 로그에 남김
+        strcpy(trans->account_number, account_number);
     strcpy(trans->error_msg, err_msg);
     trans->status = TX_FAILED;
     GetTimestamp(trans->transaction_time);
+}
+
+
+// 거래 실패 메시지를 로그 큐에 추가하는 함수
+void PostFailedTrans(TransactionInfo *trans, const char* account_number, const char* err_msg) {
+    MarkFailed(trans, account_number, err_msg);
     PostMsg(LogQ, TransMem, trans); // LogTask로 전송
 }
 
@@ -522,9 +529,22 @@ void TransactionTask(void *pdata) {
             }
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
-            // 여기서 계좌 차감하지 않고 출금 Task로 넘기기
+            // 여기서 계좌 차감하지 않고 출금 Task로 넘긴 뒤, 메일박스로 처리 결과를 받음
+            // (현금 Task가 우선순위가 높아 요청을 보내는 즉시 실행되고 결과를 회신)
             trans->status = TX_PENDING;
-            PostMsg(TransToCashQ, TransMem, trans); // 출금 Task로 전달
+            if (PostMsg(TransToCashQ, TransMem, trans)) { // 출금 Task로 전달
+                trans = (TransactionInfo*)OSMboxPend(CashResultMbox, 0, &err);
+
+                if (trans->status == TX_SUCCESS) {
+                    OSSemPend(AccountSem, 0, &err);
+                    long balance_after = accounts[acc_index].balance;
+                    OSSemPost(AccountSem);
+                    printf("[거래처리] %ld원 출금 완료. 현재 잔액: %ld원\n", trans->amount, balance_after);
+                } else {
+                    printf("[거래처리] 출금 실패: %s\n", trans->error_msg);
+                }
+                PostMsg(LogQ, TransMem, trans); // LogTask로 전달
+            }
         }
 
         // 입금 선택
@@ -691,15 +711,21 @@ void CashDispenserTask(void *pdata) {
             if (reject_msg != NULL) {
                 if (strcmp(reject_msg, "ATM 현금 부족") == 0) printf("[현금출납] 현금 부족! 관리자 호출 필요\n");
                 else printf("[현금출납] %s → 출금 취소\n", reject_msg);
-                PostFailedTrans(trans, trans->account_number, reject_msg);
-                continue;
+                MarkFailed(trans, trans->account_number, reject_msg);
+            } else {
+                printf("[현금출납] 현금 준비 중... %ld원 배출\n", trans->amount);
+                trans->status = TX_SUCCESS;
+                GetTimestamp(trans->transaction_time); // 거래 시간 저장
             }
-
-            printf("[현금출납] 현금 준비 중... %ld원 출금 완료\n", trans->amount);
-            trans->status = TX_SUCCESS;
-            GetTimestamp(trans->transaction_time); // 거래 시간 저장
+        } else {
+            MarkFailed(trans, trans->account_number, "출금이 아닌 요청");
         }
-        PostMsg(LogQ, TransMem, trans); // LogTask로 전달
+
+        // 처리 결과를 거래 Task에 회신 (로그 기록은 거래 Task가 담당)
+        if (OSMboxPost(CashResultMbox, (void*)trans) != OS_NO_ERR) {
+            printf("[현금출납] 결과 회신 실패\n");
+            PostMsg(LogQ, TransMem, trans);
+        }
     }
 }
 
@@ -775,9 +801,10 @@ int main(void) {
     CardToAuthQ = OSQCreate(&cardBuf[0], 3);            // 카드 Task -> 인증 Task
     AuthToTransQ = OSQCreate(&authBuf[0], 3);           // 인증 Task -> 거래 Task
     TransToCashQ = OSQCreate(&transBuf[0], 3);          // 거래 Task -> 현금 Task
-    LogQ = OSQCreate(&logBuf[0], 10);                   // 거래 Task & 현금 Task -> 로그 Task
+    LogQ = OSQCreate(&logBuf[0], 10);                   // 거래 Task -> 로그 Task
+    CashResultMbox = OSMboxCreate((void*)0);            // 현금 Task -> 거래 Task (출금 결과)
 
-    if (!AccountSem || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ) {
+    if (!AccountSem || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ || !CashResultMbox) {
         printf("[시스템] 세마포어/메시지 큐 생성 실패\n");
         return 1;
     }
