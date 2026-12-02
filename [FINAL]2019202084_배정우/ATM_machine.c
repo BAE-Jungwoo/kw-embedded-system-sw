@@ -64,9 +64,12 @@ void LoadAccountsFromFile(const char* filename) {
     }
 
     char line[128];
-    while (fgets(line, sizeof(line), fp) && account_count < MAX_ACCOUNTS) {
+    int line_no = 0;
+    while (account_count < MAX_ACCOUNTS && fgets(line, sizeof(line), fp)) {
         AccountInfo acc;
-        sscanf(line, "%s %s %ld %d %d %s",
+        line_no++;
+        // 필드 길이를 버퍼 크기에 맞춰 제한하고, 6개 항목이 모두 읽힌 줄만 계좌로 등록
+        int fields = sscanf(line, "%6s %9s %ld %d %d %4s",
                acc.account_number,
                acc.owner_name,
                &acc.balance,
@@ -74,6 +77,11 @@ void LoadAccountsFromFile(const char* filename) {
                &acc.daily_used,
                acc.pin
             );
+        if (fields != 6) {
+            if (strspn(line, " \t\r\n") != strlen(line))
+                printf("[시스템] accounts.txt %d번째 줄 형식 오류 → 건너뜀\n", line_no);
+            continue;
+        }
         accounts[account_count++] = acc;
     }
     fclose(fp);
@@ -90,7 +98,7 @@ int FindAccountByCard(CardInfo *card) {
     }
     char line[64], card_no[9], acc_no[7];
     while (fgets(line, sizeof(line), fp)) {
-        sscanf(line, "%s %s", card_no, acc_no);
+        if (sscanf(line, "%8s %6s", card_no, acc_no) != 2) continue; // 빈 줄/형식 오류 건너뜀
         if (strcmp(card->card_number, card_no) == 0) {
             fclose(fp);
             for (int i = 0; i < account_count; i++) {
@@ -105,10 +113,12 @@ int FindAccountByCard(CardInfo *card) {
 }
 
 
-// 카드 유효성 검사 함수    
+// 카드 유효성 검사 함수 (YYYYMM 6자리가 아니거나 월이 1~12가 아니면 만료로 처리)
 int IsCardExpired(const char *expire_date) {
     int year, month;
+    if (strlen(expire_date) != 6 || strspn(expire_date, "0123456789") != 6) return 1;
     sscanf(expire_date, "%4d%2d", &year, &month);
+    if (month < 1 || month > 12) return 1;
 
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
@@ -215,10 +225,10 @@ void PostFailedTrans(TransactionInfo *trans, const char* account_number, const c
 // cards.txt에서 카드 정보를 무작위로 선택하여 ATM에 삽입된 것처럼 처리
 // 유효기간이 지난 카드는 거절하고, 유효한 카드는 다음 인증 Task로 전송
 void CardReaderTask(void *pdata) {
+    srand((unsigned)time(NULL)); // 랜덤 카드 선택용 시드 (rand 상태는 스레드마다 따로라 이 Task에서 한 번만 설정)
     while (1) {
         CardInfo *card = (CardInfo*)malloc(sizeof(CardInfo)); // 카드 정보를 저장할 구조체 동적 할당
         printf("\n=== ATM 기계 시뮬레이션 ===\n");
-        srand(time(NULL)); // 랜덤 카드 선택을 위해 난수 시드 설정
 
         // 카드 정보 자동 설정
         FILE *fp = fopen("cards.txt", "r");
@@ -232,7 +242,8 @@ void CardReaderTask(void *pdata) {
         // cards.txt의 각 줄을 읽어서 배열에 저장
         char lines[10][20]; // 최대 10개의 카드 정보 저장
         int line_cnt = 0;
-        while (fgets(lines[line_cnt], sizeof(lines[0]), fp) && line_cnt < 10) {
+        while (line_cnt < 10 && fgets(lines[line_cnt], sizeof(lines[0]), fp)) {
+            if (strspn(lines[line_cnt], " \t\r\n") == strlen(lines[line_cnt])) continue; // 빈 줄 건너뜀
             line_cnt++;     // 카드 정보 개수 카운트
         }
         fclose(fp);
@@ -245,7 +256,13 @@ void CardReaderTask(void *pdata) {
         }
 
         int random = rand() % line_cnt;
-        sscanf(lines[random], "%s %s", card->card_number, card->expire_date); // 랜덤으로 선택된 카드 정보를 구조체에 저장
+        // 랜덤으로 선택된 카드 정보를 구조체에 저장 (버퍼 크기에 맞춰 길이 제한)
+        if (sscanf(lines[random], "%8s %6s", card->card_number, card->expire_date) != 2) {
+            printf("[카드인식] 카드 정보 형식 오류 → 카드 반환\n");
+            free(card);
+            OSTimeDlyHMSM(0,0,3,0);
+            continue;
+        }
 
         printf("[카드인식] 카드가 삽입되었습니다. (카드 번호: %s)\n", card->card_number);
         OSTimeDlyHMSM(0,0,0,300); // 300ms 대기
@@ -666,7 +683,6 @@ void ResetTask(void *pdata) {
 // 메인 함수
 int main(void) {
     OSInit();                               // uC/OS-II 커널 초기화
-    srand(time(NULL));                      // 랜덤 초기화
     LoadAccountsFromFile("accounts.txt");   // 계좌 정보 파일 로드
 
     // 세마포어 생성
