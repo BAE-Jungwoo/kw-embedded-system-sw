@@ -66,6 +66,18 @@ typedef struct {
 } AuthResult;
 
 
+// 메시지용 고정 크기 메모리 파티션 (malloc 대신 사용: 할당 시간이 일정하고 단편화가 없음)
+// 블록 수 = 큐 크기 + 메시지를 들고 있을 수 있는 Task 수
+#define CARD_BLOCKS  5      // CardToAuthQ 3 + CardReaderTask 1 + AuthTask 1
+#define AUTH_BLOCKS  5      // AuthToTransQ 3 + AuthTask 1 + TransactionTask 1
+#define TRANS_BLOCKS 16     // LogQ 10 + TransToCashQ 3 + TransactionTask/CashDispenserTask/LogTask 각 1
+static CardInfo        CardBlocks[CARD_BLOCKS];
+static AuthResult      AuthBlocks[AUTH_BLOCKS];
+static TransactionInfo TransBlocks[TRANS_BLOCKS];
+OS_MEM *CardMem;
+OS_MEM *AuthMem;
+OS_MEM *TransMem;
+
 // 계좌 데이터
 AccountInfo accounts[MAX_ACCOUNTS];
 int account_count = 0;
@@ -114,11 +126,11 @@ int FindAccountIndex(const char *account_number) {
 }
 
 
-// 큐에 메시지를 보내는 함수: 큐가 가득 차 실패하면 메시지 메모리를 해제
-int PostMsg(OS_EVENT *queue, void *msg) {
+// 큐에 메시지를 보내는 함수: 큐가 가득 차 실패하면 메시지 블록을 파티션에 반환
+int PostMsg(OS_EVENT *queue, OS_MEM *mem, void *msg) {
     if (OSQPost(queue, msg) != OS_NO_ERR) {
         printf("[시스템] 메시지 큐가 가득 차 요청을 처리하지 못했습니다.\n");
-        free(msg);
+        OSMemPut(mem, msg);
         return 0;
     }
     return 1;
@@ -273,7 +285,7 @@ void PostFailedTrans(TransactionInfo *trans, const char* account_number, const c
     strcpy(trans->error_msg, err_msg);
     trans->status = TX_FAILED;
     GetTimestamp(trans->transaction_time);
-    PostMsg(LogQ, trans); // LogTask로 전송
+    PostMsg(LogQ, TransMem, trans); // LogTask로 전송
 }
 
 
@@ -283,9 +295,10 @@ void PostFailedTrans(TransactionInfo *trans, const char* account_number, const c
 void CardReaderTask(void *pdata) {
     srand((unsigned)time(NULL)); // 랜덤 카드 선택용 시드 (rand 상태는 스레드마다 따로라 이 Task에서 한 번만 설정)
     while (1) {
-        CardInfo *card = (CardInfo*)malloc(sizeof(CardInfo)); // 카드 정보를 저장할 구조체 동적 할당
+        INT8U mem_err;
+        CardInfo *card = (CardInfo*)OSMemGet(CardMem, &mem_err); // 카드 정보 블록 할당
         if (card == NULL) {
-            printf("[시스템] 메모리 부족\n");
+            printf("[시스템] 카드 메모리 블록 부족\n");
             OSTimeDlyHMSM(0,0,3,0);
             continue;
         }
@@ -295,7 +308,7 @@ void CardReaderTask(void *pdata) {
         FILE *fp = fopen("cards.txt", "r");
         if (!fp) {
             printf("[시스템] 카드 정보 파일을 열 수 없습니다.\n");
-            free(card); // 메모리 해제
+            OSMemPut(CardMem, card); // 메모리 해제
             OSTimeDlyHMSM(0,0,3,0); // 3초 대기
             continue;
         }
@@ -311,7 +324,7 @@ void CardReaderTask(void *pdata) {
 
         if (line_cnt == 0) {
             printf("[시스템] 카드 정보가 없습니다.\n");
-            free(card); // 메모리 해제
+            OSMemPut(CardMem, card); // 메모리 해제
             OSTimeDlyHMSM(0,0,3,0); // 3초 대기
             continue;
         }
@@ -320,7 +333,7 @@ void CardReaderTask(void *pdata) {
         // 랜덤으로 선택된 카드 정보를 구조체에 저장 (버퍼 크기에 맞춰 길이 제한)
         if (sscanf(lines[random], "%8s %6s", card->card_number, card->expire_date) != 2) {
             printf("[카드인식] 카드 정보 형식 오류 → 카드 반환\n");
-            free(card);
+            OSMemPut(CardMem, card);
             OSTimeDlyHMSM(0,0,3,0);
             continue;
         }
@@ -332,13 +345,13 @@ void CardReaderTask(void *pdata) {
 
         if (!card->is_valid) {
             printf("[카드인식] 카드 유효기간 만료 → 카드 반환\n");
-            free(card); // 메모리 해제
+            OSMemPut(CardMem, card); // 메모리 해제
             OSTimeDlyHMSM(0,0,3,0); // 3초 대기
             continue;
         }
 
         printf("[카드인식] 카드 정보 읽는 중... 완료\n");
-        PostMsg(CardToAuthQ, card); // 인증 Task로 전송
+        PostMsg(CardToAuthQ, CardMem, card); // 인증 Task로 전송
         OSTimeDlyHMSM(0,0,5,0); // 5초 대기
     }
 }
@@ -357,7 +370,7 @@ void AuthTask(void *pdata) {
         int acc_index = FindAccountByCard(card); 
         if (acc_index < 0) {
             printf("[PIN인증] 계좌를 찾을 수 없습니다 → 카드 반환\n");
-            free(card); // 메모리 해제
+            OSMemPut(CardMem, card); // 메모리 해제
             continue;
         }
 
@@ -404,24 +417,24 @@ void AuthTask(void *pdata) {
         if (!auth_success) {
             if (attempt < 3) printf("\n[PIN인증] 입력이 없어 카드 반환\n");
             else printf("[PIN인증] 3회 실패 → 카드 반환\n");
-            free(card);
+            OSMemPut(CardMem, card);
             continue;
         }
 
         printf("[PIN인증] 인증 중... 성공\n");
 
         // 인증 결과를 AuthResult 구조체에 저장 후, TransactionTask로 전송
-        AuthResult *result = (AuthResult*)malloc(sizeof(AuthResult));
+        AuthResult *result = (AuthResult*)OSMemGet(AuthMem, &err);
         if (result == NULL) {
-            printf("[시스템] 메모리 부족 → 카드 반환\n");
-            free(card);
+            printf("[시스템] 인증 메모리 블록 부족 → 카드 반환\n");
+            OSMemPut(CardMem, card);
             continue;
         }
         strcpy(result->account_number, accounts[acc_index].account_number);
         result->auth_ok = 1;
 
-        PostMsg(AuthToTransQ, result);  // 인증 성공 결과를 TransactionTask로 전송
-        free(card); // 카드 정보 메모리 해제
+        PostMsg(AuthToTransQ, AuthMem, result);  // 인증 성공 결과를 TransactionTask로 전송
+        OSMemPut(CardMem, card); // 카드 정보 메모리 해제
     }
 }
 
@@ -444,11 +457,12 @@ void TransactionTask(void *pdata) {
         printf("[거래처리] 선택: ");
         int menu_result = ReadLong(&choice);
 
-        // 거래 정보 초기화 (calloc으로 금액 등을 0으로 시작)
-        TransactionInfo *trans = (TransactionInfo*)calloc(1, sizeof(TransactionInfo));
+        // 거래 정보 블록 할당 후 0으로 초기화
+        TransactionInfo *trans = (TransactionInfo*)OSMemGet(TransMem, &err);
+        if (trans != NULL) memset(trans, 0, sizeof(TransactionInfo));
         if (trans == NULL) {
-            printf("[시스템] 메모리 부족 → 거래 취소\n");
-            free(auth);
+            printf("[시스템] 거래 메모리 블록 부족 → 거래 취소\n");
+            OSMemPut(AuthMem, auth);
             continue;
         }
         // 메뉴 번호가 1~4일 때만 거래 종류로 변환 (그 외는 -1 → 로그에 "알 수 없음")
@@ -464,7 +478,7 @@ void TransactionTask(void *pdata) {
         if (acc_index == -1) {
             printf("[거래처리] 계좌를 찾을 수 없습니다.\n");
             PostFailedTrans(trans, auth->account_number, "계좌를 찾을 수 없습니다.");
-            free(auth);
+            OSMemPut(AuthMem, auth);
             continue;
         }
 
@@ -472,7 +486,7 @@ void TransactionTask(void *pdata) {
         if (menu_result != 1 || choice < 1 || choice > 4) {
             printf("[거래처리] 잘못된 메뉴 선택 → 거래 취소\n");
             PostFailedTrans(trans, auth->account_number, "잘못된 메뉴 선택");
-            free(auth);
+            OSMemPut(AuthMem, auth);
             continue;
         }
 
@@ -483,7 +497,7 @@ void TransactionTask(void *pdata) {
             if (ReadAmount(&trans->amount) != 1) {
                 printf("[거래처리] 잘못된 금액 → 거래 취소\n");
                 PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -493,7 +507,7 @@ void TransactionTask(void *pdata) {
                 printf("[거래처리] 잔액 부족으로 거래 거절\n");
                 PostFailedTrans(trans, auth->account_number, "잔액 부족");
                 OSSemPost(AccountSem); // 계좌 정보 동기화
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
             // 일일 출금 한도 초과
@@ -503,14 +517,14 @@ void TransactionTask(void *pdata) {
                     accounts[acc_index].daily_withdraw_limit - accounts[acc_index].daily_used);
                 PostFailedTrans(trans, auth->account_number, "일일 출금 한도 초과");
                 OSSemPost(AccountSem); // 계좌 정보 동기화
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
             OSSemPost(AccountSem); // 계좌 정보 동기화
 
             // 여기서 계좌 차감하지 않고 출금 Task로 넘기기
             trans->status = TX_PENDING;
-            PostMsg(TransToCashQ, trans); // 출금 Task로 전달
+            PostMsg(TransToCashQ, TransMem, trans); // 출금 Task로 전달
         }
 
         // 입금 선택
@@ -520,7 +534,7 @@ void TransactionTask(void *pdata) {
             if (ReadAmount(&trans->amount) != 1) {
                 printf("[거래처리] 잘못된 금액 → 거래 취소\n");
                 PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -529,7 +543,7 @@ void TransactionTask(void *pdata) {
                 printf("[거래처리] 잔액 한도 초과로 입금 거절\n");
                 PostFailedTrans(trans, auth->account_number, "잔액 한도 초과");
                 OSSemPost(AccountSem);
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
             accounts[acc_index].balance += trans->amount;
@@ -543,7 +557,7 @@ void TransactionTask(void *pdata) {
             printf("[거래처리] %ld원 입금 완료. 현재 잔액: %ld원\n",
                    trans->amount, balance_after);
 
-            PostMsg(LogQ, trans); // LogTask로 전달
+            PostMsg(LogQ, TransMem, trans); // LogTask로 전달
         }
 
         // 잔액조회 선택
@@ -557,7 +571,7 @@ void TransactionTask(void *pdata) {
             trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
 
-            PostMsg(LogQ, trans); // LogTask로 전달
+            PostMsg(LogQ, TransMem, trans); // LogTask로 전달
         }
 
         // 이체 선택            
@@ -568,14 +582,14 @@ void TransactionTask(void *pdata) {
             if (ReadLine(target_account, sizeof(target_account)) != 1 || strlen(target_account) != 6) {
                 printf("[거래처리] 계좌번호는 6자리여야 합니다 → 거래 취소\n");
                 PostFailedTrans(trans, auth->account_number, "잘못된 계좌번호 입력");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
             printf("[거래처리] 이체액을 입력하세요: ");
             if (ReadAmount(&trans->amount) != 1) {
                 printf("[거래처리] 잘못된 금액 → 거래 취소\n");
                 PostFailedTrans(trans, auth->account_number, "잘못된 금액 입력");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -585,7 +599,7 @@ void TransactionTask(void *pdata) {
             if (target_index == -1) {
                 printf("[거래처리] 이체 대상 계좌가 존재하지 않습니다.\n");
                 PostFailedTrans(trans, auth->account_number, "이체 대상 계좌가 존재하지 않습니다.");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -593,7 +607,7 @@ void TransactionTask(void *pdata) {
             if (target_index == acc_index) {
                 printf("[거래처리] 본인 계좌로는 이체할 수 없습니다.\n");
                 PostFailedTrans(trans, auth->account_number, "본인 계좌로 이체 불가");
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -604,7 +618,7 @@ void TransactionTask(void *pdata) {
                 printf("[거래처리] 잔액 부족으로 이체 실패\n");
                 PostFailedTrans(trans, auth->account_number, "이체 잔액 부족");
                 OSSemPost(AccountSem); // 계좌 정보 동기화
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -613,7 +627,7 @@ void TransactionTask(void *pdata) {
                 printf("[거래처리] 받는 계좌 잔액 한도 초과로 이체 실패\n");
                 PostFailedTrans(trans, auth->account_number, "받는 계좌 잔액 한도 초과");
                 OSSemPost(AccountSem);
-                free(auth);
+                OSMemPut(AuthMem, auth);
                 continue;
             }
 
@@ -630,9 +644,9 @@ void TransactionTask(void *pdata) {
             printf("[거래처리] %ld원 이체 완료. 현재 잔액: %ld원\n",
                    trans->amount, balance_after);
 
-            PostMsg(LogQ, trans); // LogTask로 전달
+            PostMsg(LogQ, TransMem, trans); // LogTask로 전달
         }
-        free(auth); // 메모리 해제
+        OSMemPut(AuthMem, auth); // 메모리 해제
     }
 }
 
@@ -685,7 +699,7 @@ void CashDispenserTask(void *pdata) {
             trans->status = TX_SUCCESS;
             GetTimestamp(trans->transaction_time); // 거래 시간 저장
         }
-        PostMsg(LogQ, trans); // LogTask로 전달
+        PostMsg(LogQ, TransMem, trans); // LogTask로 전달
     }
 }
 
@@ -704,7 +718,7 @@ void LogTask(void *pdata) {
         log_fp = fopen("log.txt", "a");
         if (!log_fp) {
             printf("[로그관리] log.txt 파일을 열 수 없습니다.\n");
-            free(trans);
+            OSMemPut(TransMem, trans);
             continue;
         }
 
@@ -727,7 +741,7 @@ void LogTask(void *pdata) {
         if (trans->status == TX_SUCCESS) printf("[시스템] 거래가 완료되었습니다. 카드를 회수하세요.\n");
         else printf("[시스템] 거래가 취소되었습니다. 카드를 회수하세요.\n");
 
-        free(trans); // 거래 정보 동적 할당 해제
+        OSMemPut(TransMem, trans); // 거래 정보 동적 할당 해제
         OSTimeDlyHMSM(0, 0, 0, 500);
     }
 }
@@ -765,6 +779,16 @@ int main(void) {
 
     if (!AccountSem || !CashBoxSem || !CardToAuthQ || !AuthToTransQ || !TransToCashQ || !LogQ) {
         printf("[시스템] 세마포어/메시지 큐 생성 실패\n");
+        return 1;
+    }
+
+    // 메시지용 메모리 파티션 생성
+    INT8U err;
+    CardMem  = OSMemCreate(CardBlocks,  CARD_BLOCKS,  sizeof(CardInfo),        &err);
+    AuthMem  = OSMemCreate(AuthBlocks,  AUTH_BLOCKS,  sizeof(AuthResult),      &err);
+    TransMem = OSMemCreate(TransBlocks, TRANS_BLOCKS, sizeof(TransactionInfo), &err);
+    if (!CardMem || !AuthMem || !TransMem) {
+        printf("[시스템] 메모리 파티션 생성 실패\n");
         return 1;
     }
 

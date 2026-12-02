@@ -141,6 +141,10 @@ check T21 '[ "$(field 012345 3)" = 2147483000 ] && [ "$(field 123456 3)" = 10000
 if [ "$SLOW" = 1 ]; then
     run T19_daily_reset "$CARD_OK" '' 70 '123456 UserB 100000 100000 40000 2345'
     check T19 '[ "$(field 123456 5)" = 0 ]' "1분 뒤 ResetTask가 일일 사용액을 0으로 초기화"
+
+    # 거래 블록(16개)보다 많은 17건을 연속 처리해 메모리 파티션 블록이 반환되는지 확인
+    run T22_mem_recycle "$CARD_OK" "$(printf '2345\\n3\\n%.0s' $(seq 1 17))" 110
+    check T22 '[ "$(count "상태.*성공" log.utf8)" -eq 17 ] && [ "$(count "블록 부족" out.txt)" -eq 0 ]' "17건 연속 거래에도 메모리 블록 부족 없음 (성공 $(count "상태.*성공" log.utf8)건)"
 fi
 
 echo
