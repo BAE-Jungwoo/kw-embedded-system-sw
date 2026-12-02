@@ -30,7 +30,8 @@ CardReaderTask(6) ──CardToAuthQ──▶ AuthTask(5) ──AuthToTransQ─�
 ResetTask(1): 1분마다 일일 사용액 초기화 (커널에 추가한 OSResetDailyLimits 호출)
 ```
 
-- `AccountSem`: 계좌 배열 보호, `CashBoxSem`: ATM 현금 재고 보호 (잠금 순서: CashBoxSem → AccountSem)
+- `AccountMutex`: 계좌 배열 보호. 우선순위 상속(PIP = 0)이 있는 Mutex라, 낮은 Task가 쥐고 있는 동안 높은 Task가 기다리면 소유 Task를 PIP로 올려 우선순위 역전을 막음
+- `CashBoxSem`: ATM 현금 재고 보호 (잠금 순서: CashBoxSem → AccountMutex)
 - 출금: 거래 Task가 요청을 큐로 보내고 메일박스(`OSMboxPend`)로 결과를 기다림. 현금 Task가 우선순위가 높아 요청 즉시 처리 후 `OSMboxPost`로 회신
 - 메시지 메모리: `malloc` 대신 µC/OS-II 메모리 파티션(`OSMemCreate`/`OSMemGet`/`OSMemPut`) 사용. 블록 수는 큐 크기 + 메시지를 들고 있을 수 있는 Task 수
 - 괄호 안 숫자는 Task 우선순위
@@ -46,7 +47,7 @@ ATM_machine.exe
 ```
 
 과제 요구사항에 따라 커널 `OS_CORE.C`에 아래 함수를 추가하고 `uCOS_II.H`에 원형을 선언해야 한다.
-(과제 당시 작성한 원본이 남아 있지 않아 2026-11에 같은 동작으로 다시 작성)
+(과제 당시 작성한 원본이 남아 있지 않아 2026-11에 같은 동작으로 다시 작성, 2026-12 Mutex로 변경)
 
 ```c
 #include "ATM.h"
@@ -54,11 +55,11 @@ void  OSResetDailyLimits (void)
 {
     INT8U  err;
     int    i;
-    OSSemPend(AccountSem, 0, &err);
+    OSMutexPend(AccountMutex, 0, &err);
     for (i = 0; i < account_count; i++) {
         accounts[i].daily_used = 0;
     }
-    OSSemPost(AccountSem);
+    OSMutexPost(AccountMutex);
 }
 ```
 
@@ -67,8 +68,8 @@ void  OSResetDailyLimits (void)
 ## 테스트
 
 ```bash
-bash tests/run_scenarios.sh          # 20개 시나리오 (약 3분)
-bash tests/run_scenarios.sh --slow   # 일일 초기화, 메모리 블록 반환 시나리오 포함 22개 (약 6분)
+bash tests/run_scenarios.sh          # 21개 시나리오 (약 3분)
+bash tests/run_scenarios.sh --slow   # 일일 초기화, 메모리 블록 반환 시나리오 포함 23개 (약 6분)
 ```
 
 Git Bash에서 실행한다. 임시 폴더에 빌드하고 시나리오마다 계좌/카드 파일을 새로 만들어 표준 입력을 넣은 뒤, 저장된 잔액과 `log.txt`를 검사한다.
@@ -79,6 +80,7 @@ Git Bash에서 실행한다. 임시 폴더에 빌드하고 시나리오마다 �
 | T19 (일일 초기화, `--slow`) | - | 통과 |
 | T20~T21 (잔액 오버플로, 리뷰 후 추가) | - | 통과 |
 | T22 (17건 연속 거래로 메모리 블록 반환 확인, `--slow`) | - | 통과 |
+| T23 (`tests/mutex_pip_check.c`: Mutex 대기 중 LOW 우선순위 10 → 0 → 10) | - | 통과 |
 
 ## 개선 내역 (2026-12)
 
@@ -89,7 +91,7 @@ Git Bash에서 실행한다. 임시 폴더에 빌드하고 시나리오마다 �
 | 입력 | 긴 이체 계좌 입력(3000자)에서 버퍼 넘침으로 프로세스 종료 | 16바이트 버퍼 + 6자리 검사, 남은 입력 버림 |
 | 동기화 | ATM 현금 재고가 출금마다 200000원으로 다시 채워짐 | 전역 `cash_stock`, `CashBoxSem`으로 보호 |
 | 동기화 | 잔액 확인과 차감 사이에 다른 거래가 끼어들 수 있음 | 차감 직전 잠금 안에서 잔액/한도 재확인 |
-| 동기화 | 파일 저장이 잠금 밖에서 실행 | 저장을 `AccountSem` 안으로 이동 |
+| 동기화 | 파일 저장이 잠금 밖에서 실행 | 저장을 계좌 잠금 안으로 이동 |
 | 로그 | 실패 거래의 금액이 0원, 실패해도 "완료" 출력 | 요청 금액 유지, 상태별 안내 문구 |
 | 로그 | 범위 밖 메뉴가 "이체"로 기록 | enum + 이름 함수, "알 수 없음" |
 | 업무 규칙 | 본인 계좌로 이체 가능 | 실패 처리 |
@@ -98,6 +100,7 @@ Git Bash에서 실행한다. 임시 폴더에 빌드하고 시나리오마다 �
 | 파일 | 유효기간 형식(YYYYMM) 미검사 | 6자리·월 1~12 검사, 위반 시 만료 처리 |
 | 구조 | 계좌 검색 반복문 4곳 중복, 할당/큐 실패 미처리 | `FindAccountIndex`, `PostMsg`, NULL 검사 |
 | RTOS | `malloc`/`free`는 할당 시간이 일정하지 않고 단편화 가능 | 메모리 파티션으로 교체 (블록 5/5/16개) |
+| RTOS | 계좌 보호에 일반 세마포어 사용 (우선순위 상속 없음) | 우선순위 상속 Mutex(`OSMutexCreate`, PIP 0)로 교체 |
 | RTOS | 출금 요청만 보내고 결과를 기다리지 않아 사용자에게 결과 안내 불가 | 메일박스로 결과 회신, 성공 시 남은 잔액 안내 |
 
 ## 알려진 한계
